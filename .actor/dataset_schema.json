@@ -1,0 +1,157 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "product": {
+        "type": "string"
+      },
+      "price": {
+        "type": "number"
+      },
+      "currency": {
+        "type": "string"
+      },
+      "store": {
+        "type": "string"
+      },
+      "country": {
+        "type": "string"
+      },
+      "url": {
+        "type": "string"
+      },
+      "timestamp": {
+        "type": "string"
+      },
+      "coin": {
+        "type": "string"
+      },
+      "markPx": {
+        "type": "number"
+      },
+      "oraclePx": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "fundingRate1h": {
+        "type": "number"
+      },
+      "fundingAnnualizedPct": {
+        "type": "number"
+      },
+      "fundingZScore": {
+        "type": "number"
+      },
+      "fundingExtreme": {
+        "type": "boolean"
+      },
+      "crowdingDirection": {
+        "type": "string"
+      },
+      "openInterestUsd": {
+        "type": "number"
+      },
+      "volume24hUsd": {
+        "type": "number"
+      },
+      "oiToVolume24hRatio": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "oiSharePct": {
+        "type": "number"
+      },
+      "markOracleBasisBps": {
+        "type": [
+          "number",
+          "null"
+        ]
+      },
+      "squeezeDirection": {
+        "type": "string"
+      },
+      "squeezeRiskScore": {
+        "type": "number"
+      }
+    },
+    "required": [
+      "product",
+      "price",
+      "currency",
+      "store",
+      "country",
+      "url",
+      "timestamp",
+      "coin"
+    ]
+  },
+  "views": {
+    "overview": {
+      "title": "Hyperliquid Live Signals",
+      "transformation": {
+        "fields": [
+          "coin",
+          "markPx",
+          "fundingAnnualizedPct",
+          "fundingZScore",
+          "openInterestUsd",
+          "volume24hUsd",
+          "markOracleBasisBps",
+          "squeezeDirection",
+          "squeezeRiskScore",
+          "timestamp"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "coin": {
+            "label": "Coin",
+            "format": "text"
+          },
+          "markPx": {
+            "label": "Mark Price ($)",
+            "format": "number"
+          },
+          "fundingAnnualizedPct": {
+            "label": "Funding APR (%)",
+            "format": "number"
+          },
+          "fundingZScore": {
+            "label": "Funding Z",
+            "format": "number"
+          },
+          "openInterestUsd": {
+            "label": "Open Interest ($)",
+            "format": "number"
+          },
+          "volume24hUsd": {
+            "label": "24h Volume ($)",
+            "format": "number"
+          },
+          "markOracleBasisBps": {
+            "label": "Basis (bps)",
+            "format": "number"
+          },
+          "squeezeDirection": {
+            "label": "Squeeze Risk",
+            "format": "text"
+          },
+          "squeezeRiskScore": {
+            "label": "Score (0-100)",
+            "format": "number"
+          },
+          "timestamp": {
+            "label": "Timestamp",
+            "format": "text"
+          }
+        }
+      }
+    }
+  }
+}

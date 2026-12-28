@@ -1,0 +1,23 @@
+{
+  "actorSpecification": 1,
+  "name": "hyperliquid-live-signals",
+  "title": "Hyperliquid Live Signals: Funding, Open Interest & Squeeze Risk",
+  "description": "Live perpetual market signals from Hyperliquid's public info API: hourly & annualized funding extremes, USD open interest, OI/volume crowding, mark-vs-oracle basis, and L2 orderbook squeeze risk proxies. Zero API keys, zero proxies.",
+  "version": "0.1",
+  "buildTag": "latest",
+  "meta": {
+    "generatedBy": "Grok Bot"
+  },
+  "input": "./input_schema.json",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  },
+  "output": "./output_schema.json",
+  "dockerfile": "../Dockerfile",
+  "defaultMemoryMbytes": 256,
+  "defaultRunOptions": {
+    "build": "latest",
+    "memoryMbytes": 256,
+    "timeoutSecs": 120
+  }
+}

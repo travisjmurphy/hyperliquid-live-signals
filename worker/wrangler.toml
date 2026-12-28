@@ -1,0 +1,39 @@
+# Cloudflare Worker configuration for Hyperliquid Live Signal Endpoint (x402 v2 + MCP).
+# NOT DEPLOYED — staged only. Cloudflare deploys are queued until a fresh Workers+R2 token is available.
+# No account_id or private keys in this file.
+#
+# x402 defaults (CEO, 2026-12-28):
+#   Network:     Base mainnet (eip155:8453) directly. No Sepolia/testnet default.
+#   Facilitator: Coinbase CDP facilitator https://api.cdp.coinbase.com/platform/v2/x402
+#                (override with X402_FACILITATOR_URL). CDP verify/settle require JWT auth from the
+#                CDP_API_KEY_ID / CDP_API_KEY_SECRET Worker secrets; set them at deploy time with
+#                `wrangler secret put`. NOTE: worker/x402.js does not yet attach CDP auth headers.
+#   Pay-to:      X402_PAY_TO is env-driven only and fails closed (HTTP 503) if unset or invalid.
+#                Deploy target: the active onchain wallet 0x26abdbd6cfc29e49dae97643ea979677744a6866
+#                Set it at deploy time, never as a hardcoded fallback:
+#                  npx wrangler deploy --var X402_PAY_TO:0x26abdbd6cfc29e49dae97643ea979677744a6866
+#                  or `npx wrangler secret put X402_PAY_TO`
+
+name = "x402-hyperliquid-live-signals"
+main = "index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+preview_urls = false
+
+# Base mainnet
+[vars]
+X402_NETWORK = "eip155:8453"
+X402_PRICE_USD = "0.005"
+X402_FACILITATOR_URL = "https://api.cdp.coinbase.com/platform/v2/x402"
+# X402_PAY_TO intentionally not set here (env/secret at deploy time; fail-closed 503 if unset).
+
+[env.production]
+name = "x402-hyperliquid-live-signals-prod"
+workers_dev = true
+preview_urls = false
+
+[env.production.vars]
+X402_NETWORK = "eip155:8453"
+X402_PRICE_USD = "0.005"
+X402_FACILITATOR_URL = "https://api.cdp.coinbase.com/platform/v2/x402"
+# X402_PAY_TO and CDP_API_KEY_ID / CDP_API_KEY_SECRET: set via deploy --var or `wrangler secret put`.

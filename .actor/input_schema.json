@@ -1,0 +1,57 @@
+{
+  "title": "Hyperliquid Live Signals Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "mode": {
+      "title": "Signal Mode",
+      "type": "string",
+      "description": "Sorting and focus mode: all (squeeze risk + OI), funding_extremes, open_interest, or squeeze_clusters.",
+      "enum": [
+        "all",
+        "funding_extremes",
+        "open_interest",
+        "squeeze_clusters"
+      ],
+      "default": "all"
+    },
+    "coins": {
+      "title": "Coins Filter (Optional)",
+      "type": "array",
+      "description": "Optional list of perpetual symbols (e.g. [\"BTC\", \"ETH\", \"SOL\"]). Leave empty to scan all active Hyperliquid perpetuals.",
+      "editor": "stringList",
+      "items": {
+        "type": "string"
+      }
+    },
+    "minOiUsd": {
+      "title": "Minimum Open Interest (USD)",
+      "type": "number",
+      "description": "Filter out perpetuals with open interest below this USD threshold.",
+      "default": 0,
+      "minimum": 0
+    },
+    "topN": {
+      "title": "Max Results (topN)",
+      "type": "integer",
+      "description": "Maximum number of perpetual signal rows to return (1 to 250).",
+      "default": 25,
+      "minimum": 1,
+      "maximum": 250
+    },
+    "includeOrderbook": {
+      "title": "Include L2 Orderbook Enrichment",
+      "type": "boolean",
+      "description": "Fetch public L2 orderbook snapshots for the top flagged coins to compute ±1%/±2% depth and orderbook imbalance.",
+      "default": true
+    },
+    "orderbookLimit": {
+      "title": "Orderbook Enrichment Cap",
+      "type": "integer",
+      "description": "Maximum number of top-ranked coins to enrich with L2 orderbook depth (0 to 10).",
+      "default": 5,
+      "minimum": 0,
+      "maximum": 10
+    }
+  }
+}
