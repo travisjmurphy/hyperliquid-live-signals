@@ -90,9 +90,11 @@ function rpcError(id, code, message, status = 200) {
 }
 
 export async function handleMcpRequest({ request, env, fetchImpl }) {
+  let rawBodyText = "";
   let body;
   try {
-    body = await request.json();
+    rawBodyText = await request.text();
+    body = JSON.parse(rawBodyText);
   } catch {
     return rpcError(null, -32700, "Parse error: invalid JSON body", 400);
   }
@@ -145,6 +147,7 @@ export async function handleMcpRequest({ request, env, fetchImpl }) {
       request,
       env,
       fetchImpl,
+      requestBodyBytes: new TextEncoder().encode(rawBodyText),
       resource: {
         url: request.url,
         description: `MCP tools/call: ${toolName}`,
@@ -156,11 +159,7 @@ export async function handleMcpRequest({ request, env, fetchImpl }) {
           if (data.signals.length === 0) {
             return {
               skipSettle: true,
-              response: rpcResult(id, {
-                content: [{ type: "text", text: JSON.stringify(data) }],
-                structuredContent: data,
-                isError: false,
-              }),
+              response: rpcError(id, -32000, "0 matching Hyperliquid perpetuals returned; payment was not settled.", 503),
             };
           }
           return {
@@ -174,7 +173,7 @@ export async function handleMcpRequest({ request, env, fetchImpl }) {
         } catch (err) {
           return {
             skipSettle: true,
-            response: rpcError(id, -32603, `Hyperliquid upstream error: ${err?.message ?? err}`, 502),
+            response: rpcError(id, -32603, `Hyperliquid upstream error: ${err?.message ?? err}`, 503),
           };
         }
       },

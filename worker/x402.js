@@ -1,8 +1,29 @@
-// Zero-dependency x402 v2 HTTP transport implementation for Cloudflare Workers & Node.js.
-// Spec headers:
-//   402 response: PAYMENT-REQUIRED (base64 JSON PaymentRequired)
-//   Paid request: PAYMENT-SIGNATURE (base64 JSON PaymentPayload)
-//   200 response: PAYMENT-RESPONSE (base64 JSON SettlementResponse)
+// Zero-dependency x402 v2 HTTP transport backed by x402-worker-guard (pure Web Crypto).
+// Features:
+//   - Fail-closed X402_PAY_TO validation (HTTP 503, $0 settled)
+//   - Pure Web-Crypto CDP Facilitator JWT auth (Ed25519 EdDSA + P-256 ES256)
+//   - Post-fetch settlement (/verify upfront -> handler -> /settle ONLY on 2xx valid non-empty JSON)
+//   - Verifiable Ed25519 signed receipts (X-X402-Receipt + X-X402-Receipt-Sig)
+//   - 100/100 x402-preflight CORS exposure
+
+import {
+  createCdpAuthHeaders,
+  DEFAULT_ALLOW_HEADERS,
+  DEFAULT_ALLOW_METHODS,
+  DEFAULT_EXPOSE_HEADERS,
+  decodeJsonBase64,
+  encodeJsonBase64,
+  exportPublicKeyDescriptor,
+  paymentConfigUnavailableResponse,
+  RECEIPT_HEADER,
+  RECEIPT_SIG_HEADER,
+  sha256Hex,
+  signReceipt,
+  validatePayTo,
+} from "./guard/index.js";
+
+export const DEFAULT_FACILITATOR_URL = "https://api.cdp.coinbase.com/platform/v2/x402";
+export const DEFAULT_PRICE_USD = "0.005";
 
 export const NETWORK_CONFIG = {
   "eip155:8453": {
@@ -13,7 +34,7 @@ export const NETWORK_CONFIG = {
     assetSymbol: "USDC",
     decimals: 6,
     extra: { name: "USD Coin", version: "2" },
-    defaultFacilitator: "https://api.cdp.coinbase.com/platform/v2/x402",
+    defaultFacilitator: DEFAULT_FACILITATOR_URL,
   },
   "eip155:84532": {
     caip2: "eip155:84532",
@@ -23,86 +44,70 @@ export const NETWORK_CONFIG = {
     assetSymbol: "USDC",
     decimals: 6,
     extra: { name: "USDC", version: "2" },
-    defaultFacilitator: "https://api.cdp.coinbase.com/platform/v2/x402",
+    defaultFacilitator: DEFAULT_FACILITATOR_URL,
   },
-};
-
-const NETWORK_ALIASES = {
-  base: "eip155:8453",
-  "eip155:8453": "eip155:8453",
-  "base-sepolia": "eip155:84532",
-  "eip155:84532": "eip155:84532",
 };
 
 export const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Accept, PAYMENT-SIGNATURE, X-PAYMENT",
-  "Access-Control-Expose-Headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+  "Access-Control-Allow-Methods": DEFAULT_ALLOW_METHODS,
+  "Access-Control-Allow-Headers": DEFAULT_ALLOW_HEADERS,
+  "Access-Control-Expose-Headers": DEFAULT_EXPOSE_HEADERS,
 };
 
 export function encodeBase64Json(obj) {
-  const json = JSON.stringify(obj);
-  const bytes = new TextEncoder().encode(json);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
+  return encodeJsonBase64(obj);
 }
 
 export function decodeBase64Json(b64) {
-  const binary = atob(String(b64).trim());
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const text = new TextDecoder().decode(bytes);
-  return JSON.parse(text);
+  return decodeJsonBase64(b64);
 }
 
 export function usdToUsdcAtomic(priceUsd) {
-  const str = String(priceUsd ?? "0.005").trim();
-  if (!/^\d+(\.\d{1,6})?$/.test(str)) {
-    throw new Error(`Invalid X402_PRICE_USD "${str}": must be a positive decimal with up to 6 decimals`);
+  const num = Number(priceUsd);
+  if (!Number.isFinite(num) || num <= 0) {
+    throw new Error(`Invalid X402_PRICE_USD: ${priceUsd}`);
   }
-  const [whole, frac = ""] = str.split(".");
-  const padded = (frac + "000000").slice(0, 6);
-  const atomic = BigInt(whole) * 1000000n + BigInt(padded);
-  if (atomic <= 0n) {
-    throw new Error("X402_PRICE_USD must be greater than 0");
-  }
-  return atomic.toString();
+  return String(Math.round(num * 1_000_000));
 }
 
 export function resolveX402Config(env = {}) {
-  const rawNet = String(env.X402_NETWORK ?? env.NETWORK ?? "eip155:8453").trim().toLowerCase();
-  const caip2 = NETWORK_ALIASES[rawNet];
-  if (!caip2) {
-    throw new Error(`Unsupported X402_NETWORK "${rawNet}". Use eip155:8453 (base) or eip155:84532 (base-sepolia).`);
-  }
-  const net = NETWORK_CONFIG[caip2];
-  const payTo = String(env.X402_PAY_TO ?? env.PAY_TO ?? "").trim();
-  const priceUsd = String(env.X402_PRICE_USD ?? env.PRICE_USD ?? "0.005").trim();
+  const rawNet = String(env.X402_NETWORK ?? "eip155:8453").trim().toLowerCase();
+  const netDef =
+    NETWORK_CONFIG[rawNet] ??
+    Object.values(NETWORK_CONFIG).find((n) => n.alias === rawNet) ??
+    NETWORK_CONFIG["eip155:8453"];
+
+  const priceUsd = String(env.X402_PRICE_USD ?? DEFAULT_PRICE_USD);
   const amount = usdToUsdcAtomic(priceUsd);
-  const facilitatorUrl = String(env.X402_FACILITATOR_URL ?? env.FACILITATOR_URL ?? net.defaultFacilitator)
-    .trim()
-    .replace(/\/$/, "");
-  const maxTimeoutSeconds = Number(env.X402_MAX_TIMEOUT_SECONDS ?? 60) || 60;
+  const rawPayTo = env.X402_PAY_TO !== undefined && env.X402_PAY_TO !== null ? String(env.X402_PAY_TO) : "";
+  const payToCheck = validatePayTo(rawPayTo, { network: netDef.caip2 });
+  const facilitatorUrl = String(env.X402_FACILITATOR_URL ?? netDef.defaultFacilitator).replace(/\/+$/, "");
 
   return {
-    network: net.caip2,
-    networkAlias: net.alias,
-    networkLabel: net.label,
-    asset: net.asset,
-    assetSymbol: net.assetSymbol,
-    extra: net.extra,
-    payTo,
+    network: netDef.caip2,
+    networkLabel: netDef.label,
+    asset: netDef.asset,
+    assetSymbol: netDef.assetSymbol,
+    extra: netDef.extra,
     priceUsd,
     amount,
+    payTo: payToCheck.ok ? payToCheck.payTo : "",
+    payToCheck,
     facilitatorUrl,
-    maxTimeoutSeconds,
+    maxTimeoutSeconds: Number(env.X402_MAX_TIMEOUT_SECONDS ?? 300),
   };
+}
+
+export async function resolveReceiptSigningKeys(env = {}) {
+  const key = env?.X402_RECEIPT_PRIVATE_KEY;
+  if (!key) return [];
+  try {
+    const desc = await exportPublicKeyDescriptor(key);
+    return desc ? [desc] : [];
+  } catch {
+    return [];
+  }
 }
 
 export function buildPaymentRequirements(config) {
@@ -118,20 +123,17 @@ export function buildPaymentRequirements(config) {
 }
 
 export function buildPaymentRequired({ url, description, mimeType = "application/json", config, error }) {
-  return {
+  const payload = {
     x402Version: 2,
-    error: error ?? "PAYMENT-SIGNATURE header is required",
-    resource: {
-      url,
-      description,
-      mimeType,
-    },
+    resource: { url, description, mimeType },
     accepts: [buildPaymentRequirements(config)],
   };
+  if (error) payload.error = error;
+  return payload;
 }
 
 export function jsonResponse(body, status = 200, extraHeaders = {}) {
-  return new Response(JSON.stringify(body), {
+  return new Response(JSON.stringify(body, null, 2), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
@@ -149,71 +151,123 @@ export function create402Response(paymentRequired) {
   });
 }
 
+function isUsableJsonResponse(status, contentType, bodyText) {
+  if (typeof status !== "number" || status < 200 || status >= 300) {
+    return { ok: false, reason: `Handler returned HTTP ${status}` };
+  }
+  const trimmed = bodyText.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) {
+    return { ok: false, reason: "Handler returned an empty body" };
+  }
+  const ct = String(contentType || "").toLowerCase();
+  if (/text\/html|application\/xhtml/.test(ct) || /^\s*(<!doctype\s+html|<html[\s>])/i.test(trimmed)) {
+    return { ok: false, reason: "Handler returned HTML instead of JSON" };
+  }
+  try {
+    JSON.parse(trimmed);
+  } catch {
+    return { ok: false, reason: "Handler returned invalid JSON" };
+  }
+  return { ok: true };
+}
+
+async function buildFacilitatorHeaders(env, targetUrl) {
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (env?.CDP_API_KEY_ID && env?.CDP_API_KEY_SECRET) {
+    const authHeaders = await createCdpAuthHeaders({
+      keyId: env.CDP_API_KEY_ID,
+      keySecret: env.CDP_API_KEY_SECRET,
+      method: "POST",
+      url: targetUrl,
+    });
+    Object.assign(headers, authHeaders);
+  }
+  return headers;
+}
+
+function randomNonceHex() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 /**
- * Enforce x402 v2 payment verification before execution and settlement after non-empty success.
- * Never settles if executeResource throws or returns { charge: false }.
+ * Wraps a protected resource handler with x402 v2 payment verification,
+ * fail-closed X402_PAY_TO guard, CDP JWT facilitator auth, post-fetch settlement,
+ * and optional Ed25519 signed receipts.
  */
-export async function withX402Payment({ request, resource, env, executeResource, fetchImpl = globalThis.fetch }) {
+export async function withX402Payment({
+  request,
+  resource,
+  env,
+  executeResource,
+  fetchImpl = globalThis.fetch,
+  requestBodyBytes,
+}) {
   const config = resolveX402Config(env);
-  if (!/^0x[a-fA-F0-9]{40}$/.test(config.payTo)) {
-    // Fail closed: no payout address configured -> 503, nothing charged or settled.
-    return jsonResponse(
-      {
-        error: "Server misconfigured: X402_PAY_TO must be set to a valid 0x EVM address.",
-        charged: false,
-      },
-      503
-    );
+
+  // Fail-closed: never issue 402 or call facilitator without a valid X402_PAY_TO
+  if (!config.payToCheck.ok) {
+    return paymentConfigUnavailableResponse(config.payToCheck);
   }
 
-  const paymentRequirements = buildPaymentRequirements(config);
-  const sigHeader = request.headers.get("PAYMENT-SIGNATURE");
-
-  if (!sigHeader) {
+  const paymentHeader = request.headers.get("PAYMENT-SIGNATURE") ?? request.headers.get("X-PAYMENT");
+  if (!paymentHeader) {
     return create402Response(
       buildPaymentRequired({
         url: resource.url,
         description: resource.description,
         mimeType: resource.mimeType,
         config,
-        error: "PAYMENT-SIGNATURE header is required",
       })
     );
   }
 
   let paymentPayload;
   try {
-    paymentPayload = decodeBase64Json(sigHeader);
-  } catch {
+    paymentPayload = decodeBase64Json(paymentHeader);
+    if (!paymentPayload || typeof paymentPayload !== "object") {
+      throw new Error("Payment payload must be a JSON object");
+    }
+  } catch (err) {
     return create402Response(
       buildPaymentRequired({
         url: resource.url,
         description: resource.description,
         mimeType: resource.mimeType,
         config,
-        error: "Invalid PAYMENT-SIGNATURE header: must be base64-encoded JSON",
+        error: `Malformed PAYMENT-SIGNATURE header: ${err?.message ?? err}`,
       })
     );
   }
 
-  if (!paymentPayload || paymentPayload.x402Version !== 2 || !paymentPayload.payload) {
-    return create402Response(
-      buildPaymentRequired({
-        url: resource.url,
-        description: resource.description,
-        mimeType: resource.mimeType,
-        config,
-        error: "Invalid payment payload: x402Version 2 and payload are required",
-      })
-    );
+  // Capture request body bytes for signed receipt requestHash
+  let reqBytes;
+  if (requestBodyBytes !== undefined) {
+    reqBytes = typeof requestBodyBytes === "string" ? new TextEncoder().encode(requestBodyBytes) : requestBodyBytes;
+  } else if (request.method !== "GET" && request.method !== "HEAD" && !request.bodyUsed) {
+    try {
+      reqBytes = new Uint8Array(await request.clone().arrayBuffer());
+    } catch {
+      reqBytes = new Uint8Array(0);
+    }
+  } else {
+    reqBytes = new Uint8Array(0);
   }
 
-  // Step 1: Verify payment authorization with facilitator
+  const paymentRequirements = buildPaymentRequirements(config);
+
+  // Step 1: Verify payment with facilitator (with CDP JWT auth when configured)
   let verifyData;
+  const verifyUrl = `${config.facilitatorUrl}/verify`;
   try {
-    const verifyRes = await fetchImpl(`${config.facilitatorUrl}/verify`, {
+    const verifyHeaders = await buildFacilitatorHeaders(env, verifyUrl);
+    const verifyRes = await fetchImpl(verifyUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: verifyHeaders,
       body: JSON.stringify({
         x402Version: 2,
         paymentPayload,
@@ -234,23 +288,53 @@ export async function withX402Payment({ request, resource, env, executeResource,
     }
   } catch (err) {
     return jsonResponse(
-      { error: `Facilitator verification error: ${err?.message ?? err}` },
-      502
+      { error: `Facilitator verification error: ${err?.message ?? err}`, settled: false },
+      503
     );
   }
 
   // Step 2: Execute protected resource before settling
-  const resourceOutcome = await executeResource();
+  let resourceOutcome;
+  try {
+    resourceOutcome = await executeResource();
+  } catch (err) {
+    return jsonResponse(
+      { error: `Upstream handler failed: ${err?.message ?? err}`, settled: false },
+      503
+    );
+  }
+
   if (resourceOutcome.skipSettle) {
     return resourceOutcome.response;
   }
 
-  // Step 3: Settle payment with facilitator
+  // Validate handler response is usable 2xx JSON before settling
+  const responseBytes = new Uint8Array(await resourceOutcome.response.arrayBuffer());
+  const responseText = new TextDecoder().decode(responseBytes);
+  const usability = isUsableJsonResponse(
+    resourceOutcome.response.status,
+    resourceOutcome.response.headers.get("content-type"),
+    responseText
+  );
+  if (!usability.ok) {
+    return jsonResponse(
+      {
+        error: "upstream_unusable_response",
+        reason: usability.reason,
+        settled: false,
+      },
+      503
+    );
+  }
+
+  // Step 3: Settle payment with facilitator (with CDP JWT auth when configured)
   let settleData;
+  const settleUrl = `${config.facilitatorUrl}/settle`;
   try {
-    const settleRes = await fetchImpl(`${config.facilitatorUrl}/settle`, {
+    const settleHeaders = await buildFacilitatorHeaders(env, settleUrl);
+    const settleRes = await fetchImpl(settleUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      headers: settleHeaders,
       body: JSON.stringify({
         x402Version: 2,
         paymentPayload,
@@ -271,26 +355,51 @@ export async function withX402Payment({ request, resource, env, executeResource,
     }
   } catch (err) {
     return jsonResponse(
-      { error: `Facilitator settlement error: ${err?.message ?? err}` },
-      502
+      { error: `Facilitator settlement error: ${err?.message ?? err}`, settled: false },
+      503
     );
   }
 
-  // Step 4: Attach canonical x402 v2 PAYMENT-RESPONSE receipt header
-  const receipt = {
+  // Step 4: Attach canonical x402 v2 PAYMENT-RESPONSE + optional Ed25519 signed receipt
+  const settlement = {
     success: true,
     transaction: settleData.transaction ?? settleData.txHash ?? "",
     network: settleData.network ?? config.network,
     payer: settleData.payer ?? verifyData.payer ?? paymentPayload?.payload?.authorization?.from ?? "",
+    payTo: config.payTo,
   };
 
   const headers = new Headers(resourceOutcome.response.headers);
-  headers.set("PAYMENT-RESPONSE", encodeBase64Json(receipt));
+  headers.set("PAYMENT-RESPONSE", encodeBase64Json(settlement));
   for (const [k, v] of Object.entries(CORS_HEADERS)) {
     if (!headers.has(k)) headers.set(k, v);
   }
 
-  return new Response(resourceOutcome.response.body, {
+  const signingKey = env?.X402_RECEIPT_PRIVATE_KEY;
+  if (signingKey) {
+    const urlObj = new URL(request.url);
+    const signingDesc = await exportPublicKeyDescriptor(signingKey).catch(() => null);
+    const signed = await signReceipt(
+      {
+        route: urlObj.pathname,
+        method: request.method,
+        requestHash: await sha256Hex(reqBytes),
+        responseHash: await sha256Hex(responseBytes),
+        timestamp: new Date().toISOString(),
+        amount: config.amount,
+        network: config.network,
+        payTo: config.payTo,
+        payer: settlement.payer || undefined,
+        txOrNonce: settlement.transaction || randomNonceHex(),
+      },
+      signingKey,
+      { kid: signingDesc?.kid }
+    );
+    headers.set(RECEIPT_HEADER, signed.receiptHeader);
+    headers.set(RECEIPT_SIG_HEADER, signed.signatureHeader);
+  }
+
+  return new Response(responseBytes, {
     status: resourceOutcome.response.status,
     headers,
   });
